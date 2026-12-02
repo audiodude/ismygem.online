@@ -1,4 +1,4 @@
-import json
+import urllib.parse
 
 import flask
 
@@ -14,6 +14,10 @@ def get_db():
   return getattr(flask.g, 'database')
 
 
+def error(status, message):
+  return flask.jsonify({'status': status, 'message': message}), status
+
+
 def validate_schedule_post(data):
   message = None
   if not data:
@@ -22,13 +26,15 @@ def validate_schedule_post(data):
     message = 'The field `email` is required'
   elif 'url' not in data:
     message = 'The field `url` is required'
+  elif urllib.parse.urlparse(str(data['url'])).scheme != 'gemini':
+    message = 'The field `url` must be a gemini:// URL'
   elif 'every_secs' not in data:
     message = 'The field `every_secs` is required'
   else:
     every_secs_int = None
     try:
       every_secs_int = int(data['every_secs'])
-    except ValueError:
+    except (TypeError, ValueError):
       message = 'The field `every_secs` must be able to be converted to an integer'
 
     if every_secs_int is not None and (every_secs_int < 60 or
@@ -36,18 +42,42 @@ def validate_schedule_post(data):
       message = 'The field `every_secs` must be between 60 and 3600'
 
   if message is not None:
-    return flask.jsonify({'status': 400, 'message': message}), 400
+    return error(400, message)
   return None
+
+
+def schedule_json(schedule):
+  failing_since = schedule.first_failure_timestamp
+  return flask.jsonify({
+      'id': schedule.id_hex,
+      'email': schedule.email,
+      'url': schedule.url,
+      'every_secs': schedule.every_secs,
+      'running': schedule.is_running,
+      'failing_since': failing_since.isoformat() + 'Z' if failing_since else None,
+  })
 
 
 def create_app():
   app = flask.Flask(__name__, static_folder='../frontend/dist')
 
+  @app.teardown_appcontext
+  def close_db(_exc):
+    db = flask.g.pop('database', None)
+    if db is not None:
+      db.close()
+
+  def load_schedule_or_404(id_hex):
+    schedule = Schedule.from_hex(get_db(), id_hex)
+    if schedule is None:
+      flask.abort(flask.make_response(error(404, 'No schedule found with that id')))
+    return schedule
+
   @app.route('/api/v1/check', methods=['POST'])
   def check_url():
     data = flask.request.get_json()
     if not data or not 'url' in data:
-      return flask.jsonify({'status': 400, 'message': 'URL is required'}), 400
+      return error(400, 'URL is required')
 
     result, message = check(data['url'])
     return flask.jsonify({'result': result, 'message': message})
@@ -59,12 +89,32 @@ def create_app():
     if resp:
       return resp
 
-    db = get_db()
-    schedule = Schedule(db)
-    schedule.insert(**data)
-    worker.send_id_email.delay(db, schedule.id_)
+    schedule = Schedule(get_db())
+    schedule.insert(data['email'], data['url'], int(data['every_secs']))
+    worker.send_id_email.delay(schedule.id_hex)
 
-    return ('NO CONTENT', 204)
+    return ('', 204)
+
+  @app.route('/api/v1/schedule/<id_hex>', methods=['GET'])
+  def get_schedule(id_hex):
+    return schedule_json(load_schedule_or_404(id_hex))
+
+  @app.route('/api/v1/schedule/<id_hex>/start', methods=['POST'])
+  def start_schedule(id_hex):
+    schedule = load_schedule_or_404(id_hex)
+    schedule.start(worker.app)
+    return schedule_json(schedule)
+
+  @app.route('/api/v1/schedule/<id_hex>/stop', methods=['POST'])
+  def stop_schedule(id_hex):
+    schedule = load_schedule_or_404(id_hex)
+    schedule.stop(worker.app)
+    return schedule_json(schedule)
+
+  @app.route('/api/v1/schedule/<id_hex>', methods=['DELETE'])
+  def delete_schedule(id_hex):
+    load_schedule_or_404(id_hex).delete(worker.app)
+    return ('', 204)
 
   @app.route('/')
   def index():

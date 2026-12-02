@@ -1,7 +1,6 @@
-from datetime import datetime
+from datetime import datetime, timezone
 import logging
 import os
-import time
 
 from celery import Celery
 import requests
@@ -34,18 +33,41 @@ def send_email(data):
 
 
 @app.task
-def check_async(url, email):
-  result, message = check(url)
-  if not result:
-    send_check_failed_email.delay(url, email, message, time.time())
-  return result
+def check_async(id_hex):
+  db = get_db()
+  try:
+    schedule = Schedule.from_hex(db, id_hex)
+    if schedule is None:
+      # The schedule was deleted but its beat entry is still around.
+      logger.warning('No schedule found for id=%s, skipping check', id_hex)
+      return None
+
+    result, message = check(schedule.url)
+    if result:
+      if schedule.first_failure_timestamp is not None:
+        schedule.set_first_failure_timestamp(None)
+    elif schedule.first_failure_timestamp is None:
+      # Only email on the first failure of a streak, not every interval.
+      now = datetime.now(timezone.utc)
+      schedule.set_first_failure_timestamp(
+          now.replace(tzinfo=None, microsecond=0))
+      send_check_failed_email.delay(schedule.url, schedule.email, message,
+                                    now.timestamp())
+    return result
+  finally:
+    db.close()
 
 
 @app.task
-def send_id_email(db, id_):
-  schedule = Schedule(db)
-  schedule.id_ = id_
-  schedule.load()
+def send_id_email(id_hex):
+  db = get_db()
+  try:
+    schedule = Schedule.from_hex(db, id_hex)
+  finally:
+    db.close()
+  if schedule is None:
+    logger.warning('No schedule found for id=%s, not sending email', id_hex)
+    return
 
   link = f'https://ismygem.online/manage/{schedule.id_hex}'
 
@@ -74,7 +96,7 @@ Thanks!
 
 @app.task
 def send_check_failed_email(url, email, message, timestamp):
-  date_string = datetime.utcfromtimestamp(timestamp).strftime(
+  date_string = datetime.fromtimestamp(timestamp, timezone.utc).strftime(
       '%a, %b %d %Y at %H:%M:%S (%Y-%m-%d)')
   data = {
       'from': 'checker@ismygem.online',

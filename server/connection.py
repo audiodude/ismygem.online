@@ -3,12 +3,16 @@ Portions copied from gemini-demo-1 by Solderpunk.
 https://tildegit.org/solderpunk/gemini-demo-1/src/branch/master/gemini-demo.py
 """
 
+import logging
 import socket
 import ssl
 import urllib.parse
 
 TIMEOUT_SECS = 30
 MAX_REDIRECTS = 10
+DEFAULT_PORT = 1965
+
+logger = logging.getLogger(__name__)
 
 
 def absolutise_url(base, relative):
@@ -21,41 +25,43 @@ def absolutise_url(base, relative):
   return relative
 
 
-def check(url):
-  parsed_url = urllib.parse.urlparse(url)
-  if False and parsed_url.scheme != "gemini":
-    return (False, 'Not a Gemini url (BAD_URL)')
+def fetch_header(parsed_url, url):
+  s = socket.create_connection(
+      (parsed_url.hostname, parsed_url.port or DEFAULT_PORT),
+      timeout=TIMEOUT_SECS)
+  try:
+    # From the Gemini spec:
+    # Clients can validate TLS connections however they like (including not at all)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
 
+    s = context.wrap_socket(s, server_hostname=parsed_url.hostname)
+    s.sendall((url + '\r\n').encode("UTF-8"))
+    return s.makefile("rb").readline().decode("UTF-8").strip()
+  finally:
+    s.close()
+
+
+def check(url):
   try:
     num_redirects = 0
     while True:
-      print(num_redirects)
       if num_redirects > MAX_REDIRECTS:
         return (False, f'Too many redirects, > {MAX_REDIRECTS} (EXCESS_REDIR)')
-      s = socket.create_connection((parsed_url.netloc, 1965),
-                                   timeout=TIMEOUT_SECS)
 
-      # From the Gemini spec:
-      # Clients can validate TLS connections however they like (including not at all)
-      context = ssl.SSLContext()
-      context.check_hostname = False
-      context.verify_mode = ssl.CERT_NONE
+      parsed_url = urllib.parse.urlparse(url)
+      if parsed_url.scheme != 'gemini' or not parsed_url.hostname:
+        return (False, 'Not a Gemini url (BAD_URL)')
 
-      s = context.wrap_socket(s, server_hostname=parsed_url.netloc)
-      s.sendall((url + '\r\n').encode("UTF-8"))
-
-      # Get header and check for redirects
-      fp = s.makefile("rb")
-      header = fp.readline()
-      header = header.decode("UTF-8").strip()
-      # This is too dumb to get mimes with spaces, but works for basic code checking
-      # and redirects.
-      status, mime = header.split()[:2]
+      # The header is "<STATUS><SPACE><META>", where META may be empty.
+      status, _, meta = fetch_header(parsed_url, url).partition(' ')
+      if not status:
+        return (False, 'Empty response from the server (BAD_RESPONSE)')
 
       # Follow redirects
       if status.startswith("3"):
-        url = absolutise_url(url, mime)
-        parsed_url = urllib.parse.urlparse(url)
+        url = absolutise_url(url, meta.strip())
         num_redirects += 1
       # Otherwise, we're done.
       else:
@@ -71,7 +77,7 @@ def check(url):
   except OSError:
     return (False, 'An unknown networking error occurred (NET_UNKNOWN)')
   except Exception:
-    raise
+    logger.exception('Unexpected error checking %s', url)
     return (False,
             'A system error occurred while trying to check the site (SYSTEM)')
 

@@ -8,3 +8,4 @@ primary_region = "sjc"
 
 [processes]
   worker = "celery -A server.worker worker --loglevel=INFO"
+  beat = "celery -A server.worker beat -S redbeat.RedBeatScheduler --loglevel=INFO"
